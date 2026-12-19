@@ -75,13 +75,23 @@ function states(lot: Lot): StockState[] {
   if (days !== null && days > 90 && timeLeft(lot.expiry) > 30) result.push("Excédentaire");
   return result.length ? result : ["Stock normal"];
 }
-const tones: Record<StockState, string> = {
-  "Rupture imminente": "bg-[#ffeded] text-[#a42d3e]",
-  "Stock faible": "bg-[#fff1dc] text-[#835013]",
-  "Péremption proche": "bg-[#f3ecff] text-[#674395]",
-  "Excédentaire": "bg-[#e9f1ff] text-[#345897]",
-  "Stock normal": "bg-[#e7f6ef] text-[#18734f]",
+// One palette for every alert/status badge:
+// available = green, out of stock = red, almost out = orange, near expiry = purple.
+const TONE = {
+  green: "bg-[#e7f6ef] text-[#18734f]",
+  red: "bg-[#ffeded] text-[#a42d3e]",
+  orange: "bg-[#fff1dc] text-[#835013]",
+  purple: "bg-[#f3ecff] text-[#674395]",
+  blue: "bg-[#e9f1ff] text-[#345897]",
 };
+function stateTone(state: string): string {
+  const key = normalizeEntry(state);
+  if (["stock normal", "disponible", "available", "en stock", "in stock", "normal"].includes(key)) return TONE.green;
+  if (["rupture imminente", "rupture", "out of stock", "epuise", "rupture de stock"].includes(key)) return TONE.red;
+  if (["stock faible", "almost out", "faible", "low stock", "presque epuise"].includes(key)) return TONE.orange;
+  if (["peremption proche", "expiring soon", "expiring"].includes(key)) return TONE.purple;
+  return TONE.blue;
+}
 const adminNav: { id: string; title: string; icon: IconName; description: string }[] = [
   { id: "users", title: "Utilisateurs", icon: "users", description: "Gérez les comptes utilisateurs, les rôles et les établissements." },
   { id: "hospitals", title: "Hôpitaux", icon: "hospital", description: "Gérez les établissements hospitaliers (ajout, modification, suppression)." },
@@ -138,8 +148,113 @@ const secondary = "inline-flex min-h-11 items-center justify-center gap-2 rounde
 const field = "min-h-11 w-full rounded-lg border border-[#dce4eb] bg-white px-3 text-sm text-[#263a52]";
 const panel = "min-w-0 rounded-xl border border-[#e0e7ee] bg-white shadow-[0_2px_5px_#1a365006]";
 const muted = "text-sm text-[#52657a]";
+
+// Therapeutic protocols: demo labels are starting suggestions. Anything added
+// through the UI is stored by the API and reused by every subsequent need.
+type AddProtocolResult = { ok: boolean; name?: string; message?: string };
+const AUTRE_PROTOCOL = "Autre";
+const normalizeProtocol = (value: string) => normalizeEntry(value);
+function protocolOptions(saved: string[]) {
+  return [...new Map([...demoProtocolLabels, ...saved].filter(Boolean).map(value => [normalizeProtocol(value), value])).values()]
+    .sort((a, b) => a.localeCompare(b, "fr"));
+}
+
+function useProtocolCatalog() {
+  const [saved, setSaved] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await authFetch("/api/protocols");
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.message || "Impossible de charger les protocoles.");
+        if (active) setSaved(Array.isArray(json.data) ? json.data.map((p: any) => String(p.name || "")).filter(Boolean) : []);
+      } catch (e: any) {
+        if (active && e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur.");
+      } finally { if (active) setLoading(false); }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  async function addProtocol(rawName: string): Promise<AddProtocolResult> {
+    const name = String(rawName || "").trim();
+    if (!name) return { ok: false, message: "Saisissez le libellé du protocole." };
+    const known = protocolOptions(saved).find(value => normalizeProtocol(value) === normalizeProtocol(name));
+    if (known) return { ok: true, name: known };
+    try {
+      const res = await authFetch("/api/protocols", { method: "POST", body: JSON.stringify({ name }) });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 409) return { ok: false, message: json.message || "Impossible d’ajouter le protocole." };
+      const created = String(json.data?.name || name);
+      setSaved(prev => [...prev.filter(value => normalizeProtocol(value) !== normalizeProtocol(created)), created]);
+      return { ok: true, name: created };
+    } catch (e: any) {
+      if (e?.message === "Session expirée. Veuillez vous reconnecter.") return { ok: false, message: e.message };
+      return { ok: false, message: e?.message || "Impossible d’ajouter le protocole." };
+    }
+  }
+
+  return { protocols: protocolOptions(saved), loading, error, addProtocol };
+}
+
+function ProtocolField({ value, onChange, protocols, onAdd, canAdd = true }: {
+  value: string;
+  onChange: (value: string) => void;
+  protocols: string[];
+  onAdd: (name: string) => Promise<AddProtocolResult>;
+  canAdd?: boolean;
+}) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  async function registerProtocol() {
+    setFeedback(null);
+    const name = draft.trim();
+    if (!name) { setFeedback({ kind: "error", text: "Saisissez le libellé du protocole." }); return; }
+    setBusy(true);
+    try {
+      const result = await onAdd(name);
+      if (result.ok) {
+        const created = result.name || name;
+        onChange(created);
+        setDraft(""); setShowAdd(false);
+        setFeedback({ kind: "ok", text: `Protocole « ${created} » enregistré. Il sera proposé lors des prochaines déclarations.` });
+      } else setFeedback({ kind: "error", text: result.message || "Erreur." });
+    } catch (e: any) {
+      setFeedback({ kind: "error", text: e?.message || "Erreur." });
+    } finally { setBusy(false); }
+  }
+
+  return <div className="grid gap-1.5 text-sm font-semibold">
+    <span>Protocole thérapeutique</span>
+    <div className="flex gap-2">
+      <input name="protocol" aria-label="Protocole thérapeutique" className={field} list="need-protocols" value={value} onChange={e => {
+        const next = e.target.value;
+        onChange(next);
+        if (next.trim().toLowerCase() === AUTRE_PROTOCOL.toLowerCase()) setShowAdd(true);
+        setFeedback(null);
+      }} placeholder="Libellé ou code du protocole" maxLength={80} required />
+      {canAdd && <button type="button" className={secondary} onClick={() => setShowAdd(open => !open)} aria-label="Ajouter un nouveau protocole" title="Ajouter un nouveau protocole"><Icon name="plus" size={18} /></button>}
+    </div>
+    <datalist id="need-protocols">{protocols.map(protocol => <option key={protocol} value={protocol} />)}<option value={AUTRE_PROTOCOL} /></datalist>
+    {showAdd && <div className="grid gap-2 rounded-lg border border-[#dce4eb] bg-[#f8fafc] p-3">
+      <p className="text-xs font-bold text-[#41556c]">Nouveau protocole — enregistré une fois, réutilisable pour toutes les déclarations suivantes.</p>
+      <div className="flex flex-wrap gap-2">
+        <input className={`${field} min-w-52 flex-1`} value={draft} onChange={e => { setDraft(e.target.value); setFeedback(null); }} placeholder="Ex. : FOLFOXIRI" maxLength={80} aria-label="Libellé du nouveau protocole" />
+        <button type="button" className={primary} onClick={registerProtocol} disabled={busy}>{busy ? "Ajout…" : "Enregistrer le protocole"}</button>
+        <button type="button" className={secondary} onClick={() => { setShowAdd(false); setFeedback(null); }}>Annuler</button>
+      </div>
+      {feedback && <p role={feedback.kind === "error" ? "alert" : undefined} className={`text-xs font-semibold ${feedback.kind === "error" ? "text-[#a42d3e]" : "text-[#125c48]"}`}>{feedback.text}</p>}
+    </div>}
+  </div>;
+}
+
 function Badge({ state }: { state: StockState }) {
-  return <span className={`inline-flex w-fit items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-xs font-bold ${tones[state]}`}><span className="size-1.5 rounded-full bg-current" />{state}</span>;
+  return <span className={`inline-flex w-fit items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-xs font-bold ${stateTone(state)}`}><span className="size-1.5 rounded-full bg-current" />{state}</span>;
 }
 function Select({ label, value, change, options, placeholder }: { label: string; value: string; change: (s: string) => void; options: { value: string; label: string }[]; placeholder: string }) {
   return <div className="relative"><select aria-label={label} value={value} onChange={e => change(e.target.value)} className={`${field} appearance-none pr-8`}><option value="">{placeholder}</option>{options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select><Icon name="down" size={15} className="pointer-events-none absolute right-3 top-3.5 text-[#52657a]" /></div>;
@@ -170,9 +285,9 @@ function Metrics({ choose }: { choose?: (s: string) => void }) {
   if (loading) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement des indicateurs...</div>;
   if (error) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
   const items: { label: string; count: number; note: string; icon: IconName; color: string; filter: string }[] = [
-    { label: "Lots en inventaire", count: data?.totalLots ?? 0, note: `${data?.hospitalsTracked ?? 0} établissements suivis`, icon: "box", color: "bg-[#eaf1fc] text-[#315b95]", filter: "" },
-    { label: "Risque de rupture", count: data?.riskOfRupture ?? 0, note: "Couverture inférieure à 30 jours", icon: "alert", color: "bg-[#fcecee] text-[#a73849]", filter: "risk" },
-    { label: "Péremption proche", count: data?.expiringSoon ?? 0, note: "Dans les 30 prochains jours ou échus", icon: "clock", color: "bg-[#fff1dd] text-[#8a5315]", filter: "Péremption proche" },
+    { label: "Lots en inventaire", count: data?.totalLots ?? 0, note: `${data?.hospitalsTracked ?? 0} établissements suivis`, icon: "box", color: TONE.green, filter: "" },
+    { label: "Risque de rupture", count: data?.riskOfRupture ?? 0, note: "Couverture inférieure à 30 jours", icon: "alert", color: TONE.red, filter: "risk" },
+    { label: "Péremption proche", count: data?.expiringSoon ?? 0, note: "Dans les 30 prochains jours ou échus", icon: "clock", color: TONE.purple, filter: "Péremption proche" },
     { label: "Lots excédentaires", count: data?.surplusLots ?? 0, note: "Potentiellement transférables", icon: "swap", color: "bg-[#e6f5ee] text-[#0b7757]", filter: "Excédentaire" },
   ];
   return <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{items.map(item => {
@@ -439,7 +554,7 @@ function Alerts() {
     {loading && <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement...</div>}
     {error && <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>}
     {!loading && !error && <SimpleTable title={`Alertes automatiques · ${rows.length}`} headers={["Niveau", "Médicament / Lot", "Établissement", "Détail"]} rows={rows.map((a) => [
-      <span className={`inline-flex whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold ${a.type === "Rupture imminente" ? "bg-[#ffeded] text-[#b64156]" : a.type === "Stock faible" ? "bg-[#fff3de] text-[#9a6200]" : "bg-[#f3ecff] text-[#674395]"}`}>{a.type}</span>,
+      <span className={`inline-flex whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold ${stateTone(a.type)}`}>{a.type}</span>,
       `${a.drug?.name || "—"} · ${a.lot?.batchNumber || "—"}`,
       a.hospital?.name || "—",
       a.detail || "—",
@@ -497,7 +612,9 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
   const [needsNotice, setNeedsNotice] = useState("");
   const [formError, setFormError] = useState("");
   const [dci, setDci] = useState("");
+  const [protocol, setProtocol] = useState("");
   const [savingNeed, setSavingNeed] = useState(false);
+  const { protocols, addProtocol } = useProtocolCatalog();
   const [apiLots, setApiLots] = useState<ApiLot[]>([]);
   const [apiAlerts, setApiAlerts] = useState<ApiAlert[]>([]);
   const [stockLoading, setStockLoading] = useState(true);
@@ -610,6 +727,10 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
       setFormError("Renseignez la DCI, la présentation, la localisation et le libellé du protocole.");
       return;
     }
+    if (protocol.trim().toLowerCase() === AUTRE_PROTOCOL.toLowerCase()) {
+      setFormError("Ajoutez le nouveau protocole avant d’enregistrer le besoin.");
+      return;
+    }
     setSavingNeed(true); setFormError(""); setNeedsNotice("");
     try {
       const hospital = (userRole === "oncologue") ? myHospitalId : text("hospital");
@@ -627,7 +748,7 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
       const json = await res.json();
       if (!res.ok) throw new Error(json.message || "Impossible d’enregistrer le besoin.");
       setNeedsNotice("Besoin enregistré.");
-      setDci(""); form.reset();
+      setDci(""); setProtocol(""); form.reset();
       await loadNeeds();
     } catch (e: any) {
       if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setFormError(e.message || "Erreur.");
@@ -671,15 +792,14 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
         <label className="grid gap-1.5 text-sm font-semibold">Médicament (DCI)<input name="medicine" className={field} list="need-medicines" value={dci} onChange={e => setDci(e.target.value)} placeholder="Saisir une DCI" maxLength={80} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Dosage de la présentation<input key={normalizeEntry(dci)} name="dose" className={field} list="need-presentations" placeholder="Inscrit sur le conditionnement" maxLength={80} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Localisation tumorale<input name="localization" className={field} list="need-localizations" placeholder="Ex. : sein" maxLength={80} required /></label>
-        <label className="grid gap-1.5 text-sm font-semibold">Protocole thérapeutique<input name="protocol" className={field} list="need-protocols" placeholder="Libellé ou code du protocole" maxLength={80} required /></label>
+        <ProtocolField value={protocol} onChange={setProtocol} protocols={protocols} onAdd={addProtocol} canAdd={userRole === "admin" || userRole === "oncologue" || userRole === "pch" || userRole === "administration"} />
         <label className="grid gap-1.5 text-sm font-semibold">Nombre de cures prévues<input name="cycles" className={field} type="number" min={1} max={1000000} step={1} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Quantité (unités)<input className={field} name="qty" type="number" min={1} max={1000000} step={1} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Date souhaitée<input className={field} name="due" type="date" min={dateInput(today)} max="2100-12-31" required /></label>
         <datalist id="need-medicines">{names.map(name => <option key={name} value={name} />)}</datalist>
         <datalist id="need-presentations">{presentations.map(dose => <option key={dose} value={dose} />)}</datalist>
         <datalist id="need-localizations">{tumorSites.map(value => <option key={value} value={value} />)}</datalist>
-        <datalist id="need-protocols">{demoProtocolLabels.map(value => <option key={value} value={value} />)}</datalist>
-        <p className={`${muted} sm:col-span-2 xl:col-span-4`}>Les suggestions de démonstration ne constituent pas un référentiel algérien validé. Le protocole est enregistré comme un libellé, sans recommandation ni calcul de dose. La quantité est saisie séparément du nombre de cures.</p>
+        <p className={`${muted} sm:col-span-2 xl:col-span-4`}>Les suggestions de démonstration ne constituent pas un référentiel algérien validé. Choisissez « Autre » pour enregistrer un nouveau protocole : il sera conservé et proposé lors des prochaines déclarations. Le protocole reste un libellé, sans recommandation ni calcul de dose.</p>
         {formError && <p role="alert" className="text-sm font-semibold text-[#a42d3e] sm:col-span-2 xl:col-span-4">{formError}</p>}
         <button type="submit" className={`${primary} justify-self-start sm:col-span-2 xl:col-span-4`}><Icon name="plus" size={18} /> Enregistrer le besoin</button>
       </form>
@@ -2030,6 +2150,7 @@ function NeedsPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState({ hospital: "", dci: "", dosage: "", quantity: "", dueDate: "", localization: "", protocol: "", cycles: "" });
+  const { protocols, addProtocol } = useProtocolCatalog();
   async function load() {
     try { setLoading(true); setError(""); const [nR, hR] = await Promise.all([authFetch('/api/needs'), authFetch('/api/hospitals')]);
       const nJ = await nR.json(); const hJ = await hR.json();
@@ -2042,6 +2163,10 @@ function NeedsPage() {
   useEffect(()=>{ load(); }, []);
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); setError(""); setNotice("");
+    if (form.protocol.trim().toLowerCase() === AUTRE_PROTOCOL.toLowerCase()) {
+      setError("Ajoutez le nouveau protocole avant de créer le besoin.");
+      return;
+    }
     try {
       const body:any = { ...form, quantity: Number(form.quantity), cycles: form.cycles ? Number(form.cycles) : undefined };
       if (!body.localization) delete body.localization; if (!body.protocol) delete body.protocol; if (!body.cycles) delete body.cycles;
@@ -2070,7 +2195,7 @@ function NeedsPage() {
         <label className="grid gap-1.5 text-sm font-semibold">Quantité<input className={field} type="number" min={1} value={form.quantity} onChange={e=>setForm({...form,quantity:e.target.value})} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Date souhaitée<input className={field} type="date" value={form.dueDate} onChange={e=>setForm({...form,dueDate:e.target.value})} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Localisation<input className={field} value={form.localization} onChange={e=>setForm({...form,localization:e.target.value})} /></label>
-        <label className="grid gap-1.5 text-sm font-semibold">Protocole<input className={field} value={form.protocol} onChange={e=>setForm({...form,protocol:e.target.value})} /></label>
+        <ProtocolField value={form.protocol} onChange={value=>setForm({...form,protocol:value})} protocols={protocols} onAdd={addProtocol} />
         <label className="grid gap-1.5 text-sm font-semibold">Cycles<input className={field} type="number" min={1} value={form.cycles} onChange={e=>setForm({...form,cycles:e.target.value})} /></label>
         <div className="sm:col-span-2 xl:col-span-4"><button className={primary} type="submit"><Icon name="plus" size={16}/>Créer</button></div>
       </form>
