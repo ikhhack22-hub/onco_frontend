@@ -38,7 +38,7 @@ function Icon({ name, size = 20, className = "" }: { name: IconName; size?: numb
 
 const FacilityContext = createContext<Facility[]>([]);
 const useFacilities = () => useContext(FacilityContext);
-type Lot = { id: number; drug: string; dci: string; dose: string; site: number; batch: string; qty: number; expiry: string; monthly: number };
+type Lot = { id: number; drug: string; dci: string; dose: string; site: number; batch: string; qty: number; expiry: string; monthly: number; minQty: number };
 const day = 86400000;
 const today = new Date();
 function dateInput(d: Date) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
@@ -70,9 +70,9 @@ function states(lot: Lot): StockState[] {
   const days = coverage(lot);
   const result: StockState[] = [];
   if (!usable(lot) || (days !== null && days < 10)) result.push("Rupture imminente");
-  else if (days !== null && days < 30) result.push("Stock faible");
+  else if (usable(lot) <= lot.minQty || (days !== null && days < 30)) result.push("Stock faible");
   if (timeLeft(lot.expiry) <= 30) result.push("Péremption proche");
-  if (days !== null && days > 90 && timeLeft(lot.expiry) > 30) result.push("Excédentaire");
+  if (usable(lot) > lot.minQty && days !== null && days > 90 && timeLeft(lot.expiry) > 30) result.push("Excédentaire");
   return result.length ? result : ["Stock normal"];
 }
 // One palette for every alert/status badge:
@@ -286,7 +286,7 @@ function Metrics({ choose }: { choose?: (s: string) => void }) {
   if (error) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
   const items: { label: string; count: number; note: string; icon: IconName; color: string; filter: string }[] = [
     { label: "Lots en inventaire", count: data?.totalLots ?? 0, note: `${data?.hospitalsTracked ?? 0} établissements suivis`, icon: "box", color: TONE.green, filter: "" },
-    { label: "Risque de rupture", count: data?.riskOfRupture ?? 0, note: "Couverture inférieure à 30 jours", icon: "alert", color: TONE.red, filter: "risk" },
+    { label: "Risque de rupture", count: data?.riskOfRupture ?? 0, note: "Seuil d’alerte atteint ou couverture inférieure à 30 jours", icon: "alert", color: TONE.red, filter: "risk" },
     { label: "Péremption proche", count: data?.expiringSoon ?? 0, note: "Dans les 30 prochains jours ou échus", icon: "clock", color: TONE.purple, filter: "Péremption proche" },
     { label: "Lots excédentaires", count: data?.surplusLots ?? 0, note: "Potentiellement transférables", icon: "swap", color: "bg-[#e6f5ee] text-[#0b7757]", filter: "Excédentaire" },
   ];
@@ -377,6 +377,7 @@ function Stock({ initialSite = "" }: { initialSite?: string }) {
         site: siteIndex >= 0 ? siteIndex : -1,
         batch: l.batchNumber || "—",
         qty: Number(l.quantity || 0),
+        minQty: Number(l.minQuantity ?? 10),
         expiry: String(l.expiryDate || "").slice(0, 10),
         monthly,
         _hid: hid,
@@ -410,7 +411,7 @@ function Stock({ initialSite = "" }: { initialSite?: string }) {
     <Metrics choose={s => { setState(s); setPage(1); }} />
     <section aria-labelledby="inventory" className={`${panel} overflow-hidden`}>
       <div className="flex flex-wrap items-start justify-between gap-2 px-5 pt-5 pb-4">
-        <div><h2 id="inventory" className="text-lg font-extrabold tracking-tight">Inventaire des médicaments</h2><p className={`mt-0.5 ${muted}`}>Disponibilité, couverture et péremption par lot.</p><details className={`mt-1 ${muted}`}><summary className="flex min-h-11 w-fit cursor-pointer items-center gap-1.5 font-semibold text-[#087558]"><Icon name="down" size={15} /> Règles de couverture et d’alerte</summary><p className="max-w-2xl pb-1">Couverture par lot : unités non périmées × 30 ÷ consommation mensuelle, arrondie à l’entier inférieur. Rupture imminente sous 10 jours ou si aucune unité n’est utilisable ; stock faible de 10 à 29 jours. Les lots échus ou à échéance dans les 30 jours sont signalés. Au-delà de 90 jours de couverture, les unités dépassant trois mois de consommation peuvent être proposées si le lot n’expire pas dans les 30 jours, déduction faite des réservations.</p></details></div>
+        <div><h2 id="inventory" className="text-lg font-extrabold tracking-tight">Inventaire des médicaments</h2><p className={`mt-0.5 ${muted}`}>Disponibilité, couverture et péremption par lot.</p><details className={`mt-1 ${muted}`}><summary className="flex min-h-11 w-fit cursor-pointer items-center gap-1.5 font-semibold text-[#087558]"><Icon name="down" size={15} /> Règles de couverture et d’alerte</summary><p className="max-w-2xl pb-1">Couverture par lot : unités non périmées × 30 ÷ consommation mensuelle, arrondie à l’entier inférieur. Rupture imminente sous 10 jours de couverture ou si aucune unité n’est utilisable ; stock faible (stock presque épuisé) dès que le stock disponible atteint le seuil d’alerte du lot (10 unités par défaut, modifiable lors de l’ajout du lot), ou de 10 à 29 jours de couverture. Les lots échus ou à échéance dans les 30 jours sont signalés. Au-delà de 90 jours de couverture et si le stock est au-dessus du seuil d’alerte du lot, les unités dépassant trois mois de consommation peuvent être proposées si le lot n’expire pas dans les 30 jours, déduction faite des réservations.</p></details></div>
         <span className="rounded-full bg-[#edf2f7] px-3 py-1 text-xs font-bold text-[#405670]">{filtered.length} {filtered.length === 1 ? "lot" : "lots"}</span>
       </div>
       <div className="grid gap-2.5 px-5 pb-5 sm:grid-cols-2 xl:grid-cols-[minmax(215px,1.45fr)_minmax(115px,.68fr)_minmax(145px,.95fr)_minmax(140px,.85fr)_auto]">
@@ -884,6 +885,7 @@ type LotRow = {
   hospital?: { _id: string; name?: string; city?: string; region?: string } | string;
   batchNumber: string;
   quantity: number;
+  minQuantity?: number;
   expiryDate: string;
 };
 type StockRow = {
@@ -1103,7 +1105,7 @@ function LotsPage() {
   const [filterHospital, setFilterHospital] = useState("");
   const [filterDrug, setFilterDrug] = useState("");
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ drug: "", hospital: "", batchNumber: "", quantity: "", expiryDate: "" });
+  const [form, setForm] = useState({ drug: "", hospital: "", batchNumber: "", quantity: "", minQuantity: "10", expiryDate: "" });
 
   function hid(v: any) { return typeof v === "string" ? v : (v?._id || ""); }
   function hname(v: any) { return typeof v === "string" ? v : (v?.name || "—"); }
@@ -1155,7 +1157,7 @@ function LotsPage() {
 
   function resetForm() {
     setEditingId(null);
-    setForm({ drug: "", hospital: isPharmacist ? myHospitalId : "", batchNumber: "", quantity: "", expiryDate: "" });
+    setForm({ drug: "", hospital: isPharmacist ? myHospitalId : "", batchNumber: "", quantity: "", minQuantity: "10", expiryDate: "" });
   }
 
   function startEdit(l: LotRow) {
@@ -1165,6 +1167,7 @@ function LotsPage() {
       hospital: hid(l.hospital),
       batchNumber: l.batchNumber || "",
       quantity: String(l.quantity ?? ""),
+      minQuantity: String(l.minQuantity ?? 10),
       expiryDate: l.expiryDate ? new Date(l.expiryDate).toISOString().slice(0, 10) : "",
     });
     setNotice(""); setError("");
@@ -1177,6 +1180,7 @@ function LotsPage() {
       const payload: any = {
         batchNumber: form.batchNumber,
         quantity: Number(form.quantity),
+        minQuantity: form.minQuantity === "" ? 10 : Number(form.minQuantity),
         expiryDate: form.expiryDate,
       };
       let url = "/api/lots";
@@ -1245,7 +1249,7 @@ function LotsPage() {
     <div className={`grid gap-5 ${canManage ? "xl:grid-cols-[420px_minmax(0,1fr)]" : ""}`}>
       {canManage && <section className={`${panel} p-5`}>
         <h2 className="text-lg font-extrabold">{editingId ? "Modifier le lot" : "Ajouter un lot"}</h2>
-        <p className={`mt-1 ${muted}`}>{editingId ? "Modifier numéro de lot, quantité ou date de péremption (médicament/hôpital non modifiables)." : "Créer un lot réel pour un médicament et un hôpital."}</p>
+        <p className={`mt-1 ${muted}`}>{editingId ? "Modifier numéro de lot, quantité, seuil d’alerte ou date de péremption (médicament/hôpital non modifiables)." : "Créer un lot réel pour un médicament et un hôpital, avec son seuil d’alerte."}</p>
         <form onSubmit={submit} className="mt-4 space-y-4">
           <label className="grid gap-1.5 text-sm font-semibold">Médicament
             <select required disabled={!!editingId} value={form.drug} onChange={e => setForm({ ...form, drug: e.target.value })} className={`${inputCls} disabled:bg-[#f4f7fb]`}>
@@ -1266,6 +1270,10 @@ function LotsPage() {
             <label className="grid gap-1.5 text-sm font-semibold">Quantité<input required type="number" min={0} value={form.quantity} onChange={e => setForm({ ...form, quantity: e.target.value })} className={inputCls} placeholder="0" /></label>
             <label className="grid gap-1.5 text-sm font-semibold">Date de péremption<input required type="date" value={form.expiryDate} onChange={e => setForm({ ...form, expiryDate: e.target.value })} className={inputCls} /></label>
           </div>
+          <label className="grid gap-1.5 text-sm font-semibold">Seuil d’alerte (quantité minimale)
+            <input required type="number" min={0} max={1000000} step={1} value={form.minQuantity} onChange={e => setForm({ ...form, minQuantity: e.target.value })} className={inputCls} placeholder="10" />
+            <span className={`${muted} text-xs font-normal`}>Une alerte « Stock faible » s’affiche dès que le stock disponible atteint ce niveau ou passe en dessous. Par défaut : 10 unités.</span>
+          </label>
           {error && <p className="text-sm font-semibold text-[#b64156]">{error}</p>}
           {notice && <p className="text-sm font-semibold text-[#087558]">{notice}</p>}
           <div className="flex flex-wrap gap-2">
@@ -1282,13 +1290,14 @@ function LotsPage() {
         </div>
         {loading ? <p className={`mt-4 ${muted}`}>Chargement...</p> : lots.length === 0 ? <p className={`mt-4 ${muted}`}>Aucun lot trouvé.</p> : (
           <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[860px] text-sm">
+            <table className="w-full min-w-[940px] text-sm">
               <thead>
                 <tr className="border-b border-[#e1e8ef] text-left text-[#52657a]">
                   <th className="py-2 pr-3 font-semibold">Médicament</th>
                   <th className="py-2 pr-3 font-semibold">Hôpital</th>
                   <th className="py-2 pr-3 font-semibold">Lot</th>
                   <th className="py-2 pr-3 font-semibold">Quantité</th>
+                  <th className="py-2 pr-3 font-semibold">Seuil d’alerte</th>
                   <th className="py-2 pr-3 font-semibold">Péremption</th>
                   {canManage && <th className="py-2 font-semibold">Actions</th>}
                 </tr>
@@ -1302,6 +1311,7 @@ function LotsPage() {
                     <td className="py-3 pr-3 text-[#425870]">{hname(l.hospital)}</td>
                     <td className="py-3 pr-3 font-medium text-[#16283f]">{l.batchNumber}</td>
                     <td className="py-3 pr-3 text-[#425870]">{l.quantity}</td>
+                    <td className="py-3 pr-3 text-[#425870]">{l.minQuantity ?? 10}</td>
                     <td className="py-3 pr-3"><span className={expired ? "font-semibold text-[#b64156]" : "text-[#425870]"}>{exp ? exp.toLocaleDateString("fr-FR") : "—"}</span>{expired && <span className="ml-2 rounded-full bg-[#ffeded] px-2 py-0.5 text-xs font-semibold text-[#b64156]">Expiré</span>}</td>
                     {canManage && <td className="py-3">
                       <div className="flex gap-1">
