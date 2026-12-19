@@ -1,0 +1,93 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+
+@theme { --font-sans: 'Inter', system-ui, sans-serif; }
+@layer base {
+  :where(a, button, input, select, textarea, summary, [role='button']):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+}
+
+.figma-custom-code-fragment {
+  display: contents;
+}
+
+.figma-bypass-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 2147483647;
+  transform: translateY(-150%);
+  border-radius: 6px;
+  background: #111827;
+  color: #fff;
+  padding: 8px 12px;
+  font: 600 14px/1.2 system-ui, sans-serif;
+  text-decoration: none;
+}
+
+.figma-bypass-link:focus {
+  transform: translateY(0);
+}
+
+@keyframes intro-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.82);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(0) scale(1.04);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes intro-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes intro-progress {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.intro-pop {
+  animation: intro-pop 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.intro-rise {
+  animation: intro-rise 0.55s ease-out 0.25s both;
+}
+
+.intro-rise-delayed {
+  animation: intro-rise 0.55s ease-out 0.45s both;
+}
+
+.intro-progress {
+  transform-origin: left;
+  animation: intro-progress 1.25s ease-in-out 0.15s both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .intro-pop,
+  .intro-rise,
+  .intro-rise-delayed,
+  .intro-progress {
+    animation: none;
+  }
+}
