@@ -40,11 +40,39 @@ const FacilityContext = createContext<Facility[]>([]);
 const useFacilities = () => useContext(FacilityContext);
 type Lot = { id: number; drug: string; dci: string; dose: string; site: number; batch: string; qty: number; expiry: string; monthly: number; minQty: number };
 const day = 86400000;
-const today = new Date();
-function dateInput(d: Date) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
-function timeLeft(date: string) { return Math.round((Date.parse(date) - Date.parse(dateInput(today))) / day); }
+const today = () => new Date();
+const dateInput = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const startOfDay = (d: Date) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
+function timeLeft(date: string) { return Math.round((startOfDay(new Date(date)).getTime() - startOfDay(today()).getTime()) / day); }
 const formatDate = (value: string) => new Intl.DateTimeFormat("fr-DZ", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" }).format(new Date(value));
 const number = (value: number) => new Intl.NumberFormat("fr-DZ").format(value);
+
+// Re-runs `load` on mount, on an interval, and when the tab regains focus
+// (so changes/expiries show up without a manual refresh). `load` receives
+// `background=true` for refreshes so callers can avoid a loading flicker.
+function useAutoRefresh(load: (background?: boolean) => void | Promise<void>, deps: any[], ms = 30000) {
+  const fn = useRef(load);
+  fn.current = load;
+  useEffect(() => {
+    let active = true;
+    let first = true;
+    const run = () => { if (!active) return; const bg = !first; first = false; void fn.current(bg); };
+    run();
+    const id = window.setInterval(run, ms);
+    const onShow = () => { if (document.visibilityState === "visible") run(); };
+    window.addEventListener("focus", onShow);
+    document.addEventListener("visibilitychange", onShow);
+    return () => { active = false; window.clearInterval(id); window.removeEventListener("focus", onShow); document.removeEventListener("visibilitychange", onShow); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps);
+}
+
+// Ticks so time-based status (expiry/coverage) flips without a refresh.
+function useNow(ms = 60000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), ms); return () => window.clearInterval(id); }, [ms]);
+  return now;
+}
 // Suggestions de saisie uniquement : aucune association thérapeutique ni disponibilité officielle.
 const demoMedicines = [
   "Abiratérone", "Anastrozole", "Asparaginase", "Atézolizumab", "Azacitidine", "Bendamustine", "Bléomycine",
@@ -114,7 +142,7 @@ const nav: { id: string; title: string; icon: IconName; description: string }[] 
 const workspaces = [
   { id: "oncologue", title: "Oncologue", icon: "cross", description: "Consultez les disponibilités et déclarez les besoins en médicaments de votre établissement." },
   { id: "pharmacien", title: "Pharmacien hospitalier", icon: "pill", description: "Rapprochez les besoins déclarés des stocks disponibles et transmettez les demandes à la PCH." },
-  { id: "pch", title: "PCH", icon: "box", description: "Pharmacie centrale des hôpitaux · suivez les demandes transmises et simulez la planification du réapprovisionnement." },
+  { id: "pch", title: "PCH", icon: "box", description: "Pharmacie centrale des hôpitaux · gérez le stock du dépôt central, les transferts vers les hôpitaux et la planification des demandes." },
   { id: "admin-national", title: "Administration nationale", icon: "chart", description: "Supervisez les établissements, les alertes et l’avancement des demandes par région." },
 ] as const;
 type Workspace = typeof workspaces[number]["id"];
@@ -270,19 +298,17 @@ function Metrics({ choose }: { choose?: (s: string) => void }) {
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    (async () => {
-      try {
-        setLoading(true); setError("");
-        const res = await authFetch("/api/stats/inventory-metrics");
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.message || "Impossible de charger les indicateurs.");
-        setData(json.data);
-      } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
-      finally { setLoading(false); }
-    })();
+  useAutoRefresh(async () => {
+    try {
+      const res = await authFetch("/api/stats/inventory-metrics");
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Impossible de charger les indicateurs.");
+      setData(json.data);
+      setError("");
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
+    finally { setLoading(false); }
   }, []);
-  if (loading) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement des indicateurs...</div>;
+  if (loading && !data) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement des indicateurs...</div>;
   if (error) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
   const items: { label: string; count: number; note: string; icon: IconName; color: string; filter: string }[] = [
     { label: "Lots en inventaire", count: data?.totalLots ?? 0, note: `${data?.hospitalsTracked ?? 0} établissements suivis`, icon: "box", color: TONE.green, filter: "" },
@@ -300,20 +326,19 @@ function DashboardOverview() {
   const [alertError, setAlertError] = useState("");
   const [loadingAlerts, setLoadingAlerts] = useState(true);
   const [historyMonths, setHistoryMonths] = useState<{ label: string; total: number }[]>([]);
-  useEffect(() => {
-    (async () => {
-      try { setLoadingAlerts(true); setAlertError("");
-        const [aRes, hRes] = await Promise.all([authFetch("/api/stats/alerts"), authFetch("/api/stats/consumption-history")]);
-        const aJson = await aRes.json();
-        if (!aRes.ok) throw new Error(aJson.message || "Impossible de charger les alertes.");
-        setAlerts(Array.isArray(aJson.data?.alerts) ? aJson.data.alerts.slice(0, 3) : []);
-        const hJson = await hRes.json().catch(() => ({}));
-        if (hRes.ok && Array.isArray(hJson.data?.months)) {
-          setHistoryMonths(hJson.data.months.map((m: any) => ({ label: m.label, total: Number(m.total) || 0 })));
-        }
-      } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setAlertError(e.message || "Erreur."); }
-      finally { setLoadingAlerts(false); }
-    })();
+  useAutoRefresh(async () => {
+    try {
+      const [aRes, hRes] = await Promise.all([authFetch("/api/stats/alerts"), authFetch("/api/stats/consumption-history")]);
+      const aJson = await aRes.json();
+      if (!aRes.ok) throw new Error(aJson.message || "Impossible de charger les alertes.");
+      setAlerts(Array.isArray(aJson.data?.alerts) ? aJson.data.alerts.slice(0, 3) : []);
+      const hJson = await hRes.json().catch(() => ({}));
+      if (hRes.ok && Array.isArray(hJson.data?.months)) {
+        setHistoryMonths(hJson.data.months.map((m: any) => ({ label: m.label, total: Number(m.total) || 0 })));
+      }
+      setAlertError("");
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setAlertError(e.message || "Erreur."); }
+    finally { setLoadingAlerts(false); }
   }, []);
   return <>
     <Metrics />
@@ -344,18 +369,19 @@ function Stock({ initialSite = "" }: { initialSite?: string }) {
   const [state, setState] = useState("");
   const [page, setPage] = useState(1);
 
-  useEffect(() => { (async () => {
+  useNow(); // re-render so time-based states (expiry/coverage) update live
+  useAutoRefresh(async () => {
     try {
-      setLoading(true); setError("");
       const [lotsRes, stocksRes] = await Promise.all([authFetch('/api/lots'), authFetch('/api/stocks')]);
       const lotsJson = await lotsRes.json();
       const stocksJson = await stocksRes.json().catch(() => ({}));
       if (!lotsRes.ok) throw new Error(lotsJson.message || 'Impossible de charger les lots.');
       setRawLots(Array.isArray(lotsJson.data) ? lotsJson.data : []);
       setStockRows(stocksRes.ok && Array.isArray(stocksJson.data) ? stocksJson.data : []);
+      setError("");
     } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
     finally { setLoading(false); }
-  })(); }, []);
+  }, []);
 
   const mapped: (Lot & { _hid: string; _hospitalName: string; _city: string; _region: string })[] = useMemo(() => {
     const stockMap = new Map<string, number>();
@@ -404,8 +430,8 @@ function Stock({ initialSite = "" }: { initialSite?: string }) {
   const size = 6, pagesCount = Math.max(1, Math.ceil(filtered.length / size)), current = Math.min(page, pagesCount), start = (current - 1) * size;
   function reset() { setQuery(""); setRegion(""); setSite(""); setState(""); setPage(1); }
 
-  if (loading) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement...</div>;
-  if (error) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
+  if (loading && rawLots.length === 0) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement...</div>;
+  if (error && rawLots.length === 0) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
 
   return <>
     <Metrics choose={s => { setState(s); setPage(1); }} />
@@ -456,7 +482,7 @@ function History({ base = 0, months }: { base?: number; months?: { label: string
   const series = (months && months.length)
     ? months.map(m => ({ month: m.label, value: Number(m.total) || 0 }))
     : [.75, .84, .80, .94, .88, 1].map((factor, i) => {
-        const d = new Date(today.getFullYear(), today.getMonth() - 6 + i, 1);
+        const d = new Date(today().getFullYear(), today().getMonth() - 6 + i, 1);
         return { month: new Intl.DateTimeFormat("fr-DZ", { month: "short" }).format(d), value: Math.round(base * factor) };
       });
   const max = Math.max(1, ...series.map(s => s.value));
@@ -470,20 +496,19 @@ function Forecast() {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  useEffect(() => {
-    (async () => {
-      try { setLoading(true); setError("");
-        const qs = site ? `?hospital=${encodeURIComponent(site)}` : "";
-        const res = await authFetch(`/api/stats/forecasts${qs}`);
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.message || "Impossible de charger les prévisions.");
-        setData(json.data);
-      } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
-      finally { setLoading(false); }
-    })();
+  useAutoRefresh(async () => {
+    try {
+      const qs = site ? `?hospital=${encodeURIComponent(site)}` : "";
+      const res = await authFetch(`/api/stats/forecasts${qs}`);
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Impossible de charger les prévisions.");
+      setData(json.data);
+      setError("");
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
+    finally { setLoading(false); }
   }, [site]);
   const [hospitalOptions, setHospitalOptions] = useState<any[]>([]);
-  useEffect(() => { (async () => { try { const r = await authFetch('/api/hospitals'); const j = await r.json(); if (r.ok) setHospitalOptions(Array.isArray(j.data) ? j.data : []); } catch {} })(); }, []);
+  useAutoRefresh(async () => { try { const r = await authFetch('/api/hospitals'); const j = await r.json(); if (r.ok) setHospitalOptions(Array.isArray(j.data) ? j.data : []); } catch {} }, []);
   const items = data?.items || [];
   return <>
     <div className="max-w-xs"><Select label="Prévisions par établissement" placeholder="Tous les établissements" value={site} change={setSite} options={hospitalOptions.map((h: any) => ({ value: h._id, label: h.name }))} /></div>
@@ -503,16 +528,15 @@ function Statistics() {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  useEffect(() => {
-    (async () => {
-      try { setLoading(true); setError("");
-        const res = await authFetch("/api/stats/consumption");
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.message || "Impossible de charger les statistiques.");
-        setData(json.data);
-      } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
-      finally { setLoading(false); }
-    })();
+  useAutoRefresh(async () => {
+    try {
+      const res = await authFetch("/api/stats/consumption");
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Impossible de charger les statistiques.");
+      setData(json.data);
+      setError("");
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
+    finally { setLoading(false); }
   }, []);
   const values = mode === "Région"
     ? (data?.byRegion || []).map((r: any) => ({ name: r.region || "Inconnue", value: r.monthlyConsumption || 0 }))
@@ -538,17 +562,17 @@ function Alerts() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const types = ["Rupture imminente", "Stock faible", "Péremption proche"];
-  useEffect(() => {
-    (async () => {
-      try { setLoading(true); setError("");
-        const qs = filter ? `?type=${encodeURIComponent(filter)}` : "";
-        const res = await authFetch(`/api/stats/alerts${qs}`);
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.message || "Impossible de charger les alertes.");
-        setRows(Array.isArray(json.data?.alerts) ? json.data.alerts : []);
-      } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
-      finally { setLoading(false); }
-    })();
+  useNow();
+  useAutoRefresh(async () => {
+    try {
+      const qs = filter ? `?type=${encodeURIComponent(filter)}` : "";
+      const res = await authFetch(`/api/stats/alerts${qs}`);
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Impossible de charger les alertes.");
+      setRows(Array.isArray(json.data?.alerts) ? json.data.alerts : []);
+      setError("");
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur."); }
+    finally { setLoading(false); }
   }, [filter]);
   return <>
     <div className="max-w-xs"><Select label="Type d’alerte" value={filter} change={setFilter} placeholder="Toutes les alertes" options={types.map(t => ({ value: t, label: t }))} /></div>
@@ -563,24 +587,25 @@ function Alerts() {
   </>;
 }
 
-type NeedStage = "Déclaré" | "Transmis à la PCH" | "Planifié";
-const stageOptions: NeedStage[] = ["Déclaré", "Transmis à la PCH", "Planifié"];
+type NeedStage = "Déclaré" | "Transmis à la PCH" | "Planifié" | "Livré";
+const stageOptions: NeedStage[] = ["Déclaré", "Transmis à la PCH", "Planifié", "Livré"];
 function StageBadge({ stage }: { stage: NeedStage }) {
-  return <span className={`inline-flex whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold ${stage === "Planifié" ? "bg-[#e7f6ef] text-[#18734f]" : stage === "Transmis à la PCH" ? "bg-[#e9f1ff] text-[#345897]" : "bg-[#fff1dc] text-[#835013]"}`}>{stage}</span>;
+  return <span className={`inline-flex whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold ${stage === "Planifié" || stage === "Livré" ? "bg-[#e7f6ef] text-[#18734f]" : stage === "Transmis à la PCH" ? "bg-[#e9f1ff] text-[#345897]" : "bg-[#fff1dc] text-[#835013]"}`}>{stage}</span>;
 }
 function HospitalSupervisionTable() {
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  useEffect(() => { (async () => {
-    try { setLoading(true); setError("");
+  useAutoRefresh(async () => {
+    try {
       const res = await authFetch('/api/stats/hospital-supervision');
       const json = await res.json();
       if (!res.ok) throw new Error(json.message || 'Impossible de charger la supervision.');
       setRows(Array.isArray(json.data?.items) ? json.data.items : []);
+      setError("");
     } catch (e: any) { if (e?.message !== 'Session expirée. Veuillez vous reconnecter.') setError(e.message || 'Erreur.'); }
     finally { setLoading(false); }
-  })(); }, []);
+  }, []);
   if (loading) return <div className={`${panel} p-5 text-sm text-[#52657a]`}>Chargement...</div>;
   if (error) return <div className={`${panel} p-5 text-sm font-semibold text-[#b64156]`}>{error}</div>;
   return <SimpleTable title="Supervision des établissements" headers={["Établissement", "Région", "Lots en inventaire", "Lots à surveiller", "Transferts non planifiés", "Transferts planifiés/terminés"]} rows={rows.map((r: any) => [r.hospital?.name || '—', r.hospital?.region || '—', r.lotsInInventory ?? 0, r.lotsToMonitor ?? 0, r.transfersNonPlanifies ?? 0, r.transfersPlanifies ?? 0])} />;
@@ -635,37 +660,36 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
     } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setNeedsError(e.message || "Erreur."); }
     finally { setNeedsLoading(false); }
   }
-  useEffect(() => { loadNeeds(); }, []);
-  useEffect(() => { (async () => { try { const r = await authFetch("/api/hospitals"); const j = await r.json(); if (r.ok) setHospitals(Array.isArray(j.data) ? j.data : []); } catch {} })(); }, []);
-  useEffect(() => {
-    if (!oncology && !pharmacy && !admin) { setStockLoading(false); return; }
-    (async () => {
-      try {
-        setStockLoading(true); setStockError("");
-        const [lotsRes, alertsRes] = await Promise.all([
-          oncology ? authFetch("/api/lots") : Promise.resolve(null),
-          authFetch("/api/stats/alerts"),
-        ]);
-        if (lotsRes) {
-          const lj = await lotsRes.json();
-          if (!lotsRes.ok) throw new Error(lj.message || "Impossible de charger les lots.");
-          setApiLots(Array.isArray(lj.data) ? lj.data : []);
-        }
-        const aj = await alertsRes.json();
-        if (!alertsRes.ok) throw new Error(aj.message || "Impossible de charger les alertes.");
-        setApiAlerts(Array.isArray(aj.data?.alerts) ? aj.data.alerts : []);
-      } catch (e: any) {
-        if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setStockError(e.message || "Erreur.");
-      } finally { setStockLoading(false); }
-    })();
-  }, [oncology, pharmacy, admin]);
+  useAutoRefresh(loadNeeds, []);
+  useAutoRefresh(async () => { try { const r = await authFetch("/api/hospitals"); const j = await r.json(); if (r.ok) setHospitals(Array.isArray(j.data) ? j.data : []); } catch {} }, []);
+  async function loadStock() {
+    if (!oncology && !pharmacy && !pch && !admin) { setStockLoading(false); return; }
+    try {
+      const [lotsRes, alertsRes] = await Promise.all([
+        (oncology || pharmacy) ? authFetch("/api/lots") : Promise.resolve(null),
+        authFetch("/api/stats/alerts"),
+      ]);
+      if (lotsRes) {
+        const lj = await lotsRes.json();
+        if (!lotsRes.ok) throw new Error(lj.message || "Impossible de charger les lots.");
+        setApiLots(Array.isArray(lj.data) ? lj.data : []);
+      }
+      const aj = await alertsRes.json();
+      if (!alertsRes.ok) throw new Error(aj.message || "Impossible de charger les alertes.");
+      setApiAlerts(Array.isArray(aj.data?.alerts) ? aj.data.alerts : []);
+      setStockError("");
+    } catch (e: any) {
+      if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setStockError(e.message || "Erreur.");
+    } finally { setStockLoading(false); }
+  }
+  useAutoRefresh(loadStock, [oncology, pharmacy, pch, admin]);
 
   const inScope = (h: any) => {
     const id = h?._id || h?.id || h;
     const reg = h?.region;
     return (!site || id === site) && (!region || reg === region);
   };
-  const scopedNeeds = realNeeds.filter((n: any) => inScope(n.hospital) && (!pch || n.status !== "Déclaré"));
+  const scopedNeeds = realNeeds.filter((n: any) => inScope(n.hospital) && (!pch || !["Déclaré", "Livré"].includes(n.status)));
   const visibleNeeds = scopedNeeds.filter((n: any) => !stage || n.status === stage);
   const hospitalScopeMatch = (h?: { _id?: string; id?: string; region?: string } | string | null) => {
     if (!h) return !site && !region;
@@ -691,7 +715,16 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
     }
     return [...groups.values()];
   })() : [];
-  const alertRows = (oncology || pharmacy || admin) ? (() => {
+  const usableStockForNeed = (n: any) => apiLots.reduce((sum, l) => {
+    const lh = typeof l.hospital === "string" ? l.hospital : (l.hospital?._id || "");
+    const hid = typeof n.hospital === "string" ? n.hospital : (n.hospital?._id || "");
+    const expiry = String(l.expiryDate || "").slice(0, 10);
+    if (lh !== hid || (expiry && timeLeft(expiry) < 0)) return sum;
+    if (normalizeEntry(apiLotDci(l)) !== normalizeEntry(n.dci)) return sum;
+    if (normalizeEntry(apiLotDose(l)) !== normalizeEntry(n.dosage)) return sum;
+    return sum + Number(l.quantity || 0);
+  }, 0);
+  const alertRows = (oncology || pharmacy || pch || admin) ? (() => {
     const groups = new Map<string, { hospital: string; label: string; expiry: string; types: string[] }>();
     for (const a of apiAlerts) {
       const h = a.hospital;
@@ -767,6 +800,17 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
     } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setNeedsError(e.message || "Erreur."); }
   }
 
+  async function fulfillNeedApi(id: string) {
+    setNeedsError(""); setNeedsNotice("");
+    try {
+      const res = await authFetch(`/api/needs/${id}/fulfill`, { method: "PATCH", body: JSON.stringify({}) });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Impossible de livrer le besoin.");
+      setNeedsNotice("Besoin livré depuis le stock de l’établissement.");
+      await Promise.all([loadNeeds(), loadStock()]);
+    } catch (e: any) { if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setNeedsError(e.message || "Erreur."); }
+  }
+
   async function planNeedApi(id: string, plannedDate: string) {
     setNeedsError(""); setNeedsNotice("");
     try {
@@ -796,7 +840,7 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
         <ProtocolField value={protocol} onChange={setProtocol} protocols={protocols} onAdd={addProtocol} canAdd={userRole === "admin" || userRole === "oncologue" || userRole === "pch" || userRole === "administration"} />
         <label className="grid gap-1.5 text-sm font-semibold">Nombre de cures prévues<input name="cycles" className={field} type="number" min={1} max={1000000} step={1} required /></label>
         <label className="grid gap-1.5 text-sm font-semibold">Quantité (unités)<input className={field} name="qty" type="number" min={1} max={1000000} step={1} required /></label>
-        <label className="grid gap-1.5 text-sm font-semibold">Date souhaitée<input className={field} name="due" type="date" min={dateInput(today)} max="2100-12-31" required /></label>
+        <label className="grid gap-1.5 text-sm font-semibold">Date souhaitée<input className={field} name="due" type="date" min={dateInput(today())} max="2100-12-31" required /></label>
         <datalist id="need-medicines">{names.map(name => <option key={name} value={name} />)}</datalist>
         <datalist id="need-presentations">{presentations.map(dose => <option key={dose} value={dose} />)}</datalist>
         <datalist id="need-localizations">{tumorSites.map(value => <option key={value} value={value} />)}</datalist>
@@ -808,7 +852,7 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
     <div className={`${panel} flex flex-wrap items-end gap-3 p-4`}>
       <div className="min-w-44 flex-1 sm:flex-none"><Select label="Filtrer par région" value={region} change={v => { setRegion(v); setSite(""); }} options={regions.map(r => ({ value: r, label: r }))} placeholder="Toutes les régions" /></div>
       <div className="min-w-52 flex-1 sm:flex-none"><Select label="Filtrer par établissement" value={site} change={setSite} options={hospitals.filter((h: any) => !region || h.region === region).map((h: any) => ({ value: h._id, label: h.name }))} placeholder="Tous les établissements" /></div>
-      <div className="min-w-44 flex-1 sm:flex-none"><Select label="Filtrer les besoins par statut" value={stage} change={setStage} options={stageOptions.filter(s => !pch || s !== "Déclaré").map(s => ({ value: s, label: s }))} placeholder="Tous les statuts" /></div>
+      <div className="min-w-44 flex-1 sm:flex-none"><Select label="Filtrer les besoins par statut" value={stage} change={setStage} options={stageOptions.filter(s => !pch || !["Déclaré", "Livré"].includes(s)).map(s => ({ value: s, label: s }))} placeholder="Tous les statuts" /></div>
     </div>
     {needsNotice && <div className="rounded-lg border border-[#b9ded0] bg-[#f3fbf7] px-4 py-3 text-sm font-semibold text-[#125c48]">{needsNotice}</div>}
     {needsError && <div className="rounded-lg border border-[#f2c9d1] bg-[#fff5f7] px-4 py-3 text-sm font-semibold text-[#b64156]">{needsError}</div>}
@@ -818,15 +862,18 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
       rows={visibleNeeds.map((n: any) => {
         const due = n.dueDate ? String(n.dueDate).slice(0, 10) : "";
         const planned = n.plannedDate ? String(n.plannedDate).slice(0, 10) : "";
-        const pharmacyAction = n.status === "Déclaré" ? <button className={`${secondary} whitespace-nowrap`} onClick={() => transmitNeedApi(n._id)}>Transmettre à la PCH</button> : "—";
+        const pharmacyAction = n.status === "Déclaré" ? <div className="flex flex-wrap gap-1.5">
+          <button className={`${secondary} whitespace-nowrap`} onClick={() => fulfillNeedApi(n._id)}>Livrer</button>
+          <button className={`${secondary} whitespace-nowrap`} onClick={() => transmitNeedApi(n._id)}>Transmettre à la PCH</button>
+        </div> : "—";
         const planning = n.status === "Transmis à la PCH" ? <form className="flex min-w-36 flex-wrap gap-1.5" onSubmit={e => { e.preventDefault(); planNeedApi(n._id, String(new FormData(e.currentTarget).get("planned"))); }}>
-          <input className={field} type="date" name="planned" aria-label={`Date planifiée pour ${n.dci}`} min={dateInput(today)} max="2100-12-31" required />
+          <input className={field} type="date" name="planned" aria-label={`Date planifiée pour ${n.dci}`} min={dateInput(today())} max="2100-12-31" required />
           <button className={secondary} type="submit">Planifier</button>
         </form> : "—";
         const context = n.protocol ? <div className="min-w-32"><div className="font-semibold">{n.protocol}</div><div className={muted}>{n.localization || "—"} · {number(n.cycles ?? 0)} {(n.cycles ?? 0) === 1 ? "cure" : "cures"}</div></div> : "Non renseigné";
-        return [n.hospital?.name || "—", `${n.dci} · ${n.dosage || "—"}`, context, `${number(n.quantity || 0)} u.`, due ? formatDate(due) : "—", <StageBadge stage={n.status} />, planned ? <span>{formatDate(planned)}{due && planned > due && <span className="block font-semibold text-[#835013]">Après la date souhaitée</span>}</span> : "—", ...(pharmacy ? ["—", ...(canAct ? [pharmacyAction] : [])] : pch && canAct ? [planning] : [])];
+        return [n.hospital?.name || "—", `${n.dci} · ${n.dosage || "—"}`, context, `${number(n.quantity || 0)} u.`, due ? formatDate(due) : "—", <StageBadge stage={n.status} />, planned ? <span>{formatDate(planned)}{due && planned > due && <span className="block font-semibold text-[#835013]">Après la date souhaitée</span>}</span> : "—", ...(pharmacy ? [`${number(usableStockForNeed(n))} u.`, ...(canAct ? [pharmacyAction] : [])] : pch && canAct ? [planning] : [])];
       })} />}
-    {(oncology || pharmacy) && (stockLoading
+    {(oncology || pharmacy || pch) && (stockLoading
       ? <div className={`${panel} p-4 text-sm text-[#52657a]`}>Chargement des données de stock...</div>
       : stockError
       ? <div className={`${panel} p-4 text-sm font-semibold text-[#b64156]`}>{stockError}</div>
@@ -841,7 +888,7 @@ function WorkspacePage({ role, userRole }: { role: Workspace; userRole?: string 
     <div className="flex flex-wrap gap-2">
       {oncology && <a className={secondary} href="#forecasts">Voir les prévisions</a>}
       {pharmacy && <><a className={secondary} href="#stocks">Ouvrir les stocks</a><a className={secondary} href="#exchanges">Gérer les échanges</a></>}
-      {pch && <p className={muted}>La planification n’envoie aucune commande et ne modifie pas les stocks.</p>}
+      {pch && <><a className={secondary} href="#stocks">Ouvrir le stock du dépôt central</a><a className={secondary} href="#transfers">Gérer les transferts</a><p className={`${muted} self-center`}>La planification n’envoie aucune commande et ne modifie pas les stocks.</p></>}
       {admin && <><a className={secondary} href="#statistics">Consulter les statistiques nationales</a><a className={secondary} href="#alerts">Consulter les alertes</a></>}
     </div>
   </>;
@@ -874,10 +921,25 @@ async function authFetch(path: string, init: RequestInit = {}) {
   return res;
 }
 
+type SessionUser = { role?: string; hospital?: any } | null;
+function getSessionUser(): SessionUser {
+  try { return JSON.parse(localStorage.getItem(USER_KEY) || "null"); } catch { return null; }
+}
+function sessionHospitalId(session: SessionUser): string {
+  if (!session?.hospital) return "";
+  return typeof session.hospital === "string" ? session.hospital : (session.hospital._id || "");
+}
+function ownStockLabel(session: SessionUser, myHospitalId: string): string {
+  return session?.hospital?.name || myHospitalId || "Votre stock";
+}
+// Pharmacien (assigned hospital) and PCH (central depot) each own a scoped stock.
+const isOwnStockRole = (role?: string) => role === "pharmacien" || role === "pch";
+const canManageStock = (role?: string) => role === "admin" || isOwnStockRole(role);
+
 const roles = ["admin", "pharmacien", "oncologue", "pch", "administration"] as const;
 type Role = typeof roles[number];
 type UserRow = { _id?: string; id?: string; name: string; email: string; role: Role; hospital?: { _id: string; name: string; city?: string; kind?: string } | string | null };
-type HospitalRow = { _id: string; name: string; city?: string; kind?: string };
+type HospitalRow = { _id: string; name: string; city?: string; kind?: string; isPchDepot?: boolean };
 type DrugRow = { _id: string; name: string; dci: string; dosage: string };
 type LotRow = {
   _id: string;
@@ -940,8 +1002,8 @@ function HospitalsAdmin() {
   const [form, setForm] = useState<HospitalForm>(emptyHospital);
   const [saving, setSaving] = useState(false);
 
-  async function load() {
-    setLoading(true);
+  async function load(background = false) {
+    if (!background) setLoading(true);
     setError("");
     try {
       const res = await authFetch("/api/hospitals");
@@ -955,7 +1017,7 @@ function HospitalsAdmin() {
     }
   }
 
-  useEffect(() => { load(); }, []);
+  useAutoRefresh(load, []);
 
   function resetForm() {
     setEditingId(null);
@@ -1059,7 +1121,7 @@ function HospitalsAdmin() {
       <section className={`${panel} p-5`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div><h2 className="text-lg font-extrabold">Liste des hôpitaux</h2><p className={`mt-1 ${muted}`}>{items.length} établissement{items.length > 1 ? "s" : ""}</p></div>
-          <button onClick={load} className={secondary}>Actualiser</button>
+          <button onClick={() => void load()} className={secondary}>Actualiser</button>
         </div>
         {loading ? <p className={`mt-4 ${muted}`}>Chargement...</p> : items.length === 0 ? <p className={`mt-4 ${muted}`}>Aucun hôpital.</p> : (
           <div className="mt-4 overflow-x-auto">
@@ -1089,11 +1151,12 @@ function HospitalsAdmin() {
 }
 
 function LotsPage() {
-  const session = (() => { try { return JSON.parse(localStorage.getItem("onco_user") || "null"); } catch { return null; } })() as { role?: string; hospital?: any } | null;
+  const session = getSessionUser();
   const role = session?.role || "";
-  const myHospitalId = typeof session?.hospital === "string" ? session.hospital : (session?.hospital?._id || "");
-  const isPharmacist = role === "pharmacien";
-  const canManage = role === "admin" || role === "pharmacien";
+  const myHospitalId = sessionHospitalId(session);
+  const isScoped = isOwnStockRole(role);
+  const canManage = canManageStock(role);
+  const scopeLabel = ownStockLabel(session, myHospitalId);
 
   const [lots, setLots] = useState<LotRow[]>([]);
   const [drugs, setDrugs] = useState<DrugRow[]>([]);
@@ -1117,7 +1180,7 @@ function LotsPage() {
     try {
       const [dr, hr] = await Promise.all([
         authFetch("/api/drugs"),
-        (!isPharmacist ? authFetch("/api/hospitals") : Promise.resolve(null)),
+        (!isScoped ? authFetch("/api/hospitals?includePchDepot=true") : Promise.resolve(null)),
       ]);
       if (dr) {
         const dd = await dr.json();
@@ -1132,12 +1195,12 @@ function LotsPage() {
     }
   }
 
-  async function load() {
-    setLoading(true);
+  async function load(background = false) {
+    if (!background) setLoading(true);
     setError("");
     try {
       const params = new URLSearchParams();
-      const h = isPharmacist ? myHospitalId : filterHospital;
+      const h = isScoped ? myHospitalId : filterHospital;
       if (h) params.set("hospital", h);
       if (filterDrug) params.set("drug", filterDrug);
       const qs = params.toString() ? `?${params.toString()}` : "";
@@ -1153,11 +1216,11 @@ function LotsPage() {
   }
 
   useEffect(() => { loadRefs(); }, []);
-  useEffect(() => { load(); }, [filterHospital, filterDrug]);
+  useAutoRefresh(load, [filterHospital, filterDrug]);
 
   function resetForm() {
     setEditingId(null);
-    setForm({ drug: "", hospital: isPharmacist ? myHospitalId : "", batchNumber: "", quantity: "", minQuantity: "10", expiryDate: "" });
+    setForm({ drug: "", hospital: isScoped ? myHospitalId : "", batchNumber: "", quantity: "", minQuantity: "10", expiryDate: "" });
   }
 
   function startEdit(l: LotRow) {
@@ -1191,7 +1254,7 @@ function LotsPage() {
         // drug/hospital cannot be changed by backend
       } else {
         payload.drug = form.drug;
-        payload.hospital = isPharmacist ? myHospitalId : form.hospital;
+        payload.hospital = isScoped ? myHospitalId : form.hospital;
       }
       const res = await authFetch(url, { method, body: JSON.stringify(payload) });
       const data = await res.json().catch(() => ({}));
@@ -1234,14 +1297,14 @@ function LotsPage() {
             {drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci} ({d.dosage})</option>)}
           </select>
         </div>
-        {!isPharmacist && <div className="grid gap-1.5 text-sm font-semibold">
+        {!isScoped && <div className="grid gap-1.5 text-sm font-semibold">
           <span>Filtrer par hôpital</span>
           <select aria-label="Filtrer par hôpital" value={filterHospital} onChange={e => setFilterHospital(e.target.value)} className={`${inputCls} min-w-[220px]`}>
             <option value="">Tous les hôpitaux</option>
             {hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}
           </select>
         </div>}
-        {isPharmacist && <div className="text-sm text-[#52657a]"><span className="font-semibold">Hôpital :</span> {hospitals.find(h => h._id === myHospitalId)?.name || session?.hospital?.name || "Votre hôpital (scopé)"}</div>}
+        {isScoped && <div className="text-sm text-[#52657a]"><span className="font-semibold">{role === "pch" ? "Dépôt central :" : "Hôpital :"}</span> {hospitals.find(h => h._id === myHospitalId)?.name || scopeLabel}</div>}
         <button type="button" onClick={() => load()} className={secondary}><Icon name="search" size={16} /> Actualiser</button>
       </div>
     </div>
@@ -1257,9 +1320,9 @@ function LotsPage() {
               {drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci} ({d.dosage})</option>)}
             </select>
           </label>
-          <label className="grid gap-1.5 text-sm font-semibold">Hôpital
-            {isPharmacist
-              ? <input value={session?.hospital?.name || hospitals.find(h => h._id === myHospitalId)?.name || myHospitalId || "Hôpital assigné"} disabled className={`${inputCls} disabled:bg-[#f4f7fb]`} />
+          <label className="grid gap-1.5 text-sm font-semibold">{role === "pch" ? "Dépôt central PCH" : "Hôpital"}
+            {isScoped
+              ? <input value={scopeLabel} disabled className={`${inputCls} disabled:bg-[#f4f7fb]`} />
               : <select required disabled={!!editingId} value={form.hospital} onChange={e => setForm({ ...form, hospital: e.target.value })} className={`${inputCls} disabled:bg-[#f4f7fb]`}>
                   <option value="">Sélectionner un hôpital</option>
                   {hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}
@@ -1325,18 +1388,19 @@ function LotsPage() {
             </table>
           </div>
         )}
-        {!canManage && <p className={`mt-4 text-xs ${muted}`}>Lecture seule pour votre rôle. La création/modification est réservée à l&apos;admin et au pharmacien (son hôpital).</p>}
+        {!canManage && <p className={`mt-4 text-xs ${muted}`}>Lecture seule pour votre rôle. La création/modification est réservée à l&apos;admin, au pharmacien (son hôpital) et à la PCH (son dépôt central).</p>}
       </section>
     </div>
   </div>;
 }
 
 function StocksPage() {
-  const session = (() => { try { return JSON.parse(localStorage.getItem("onco_user") || "null"); } catch { return null; } })() as { role?: string; hospital?: any } | null;
+  const session = getSessionUser();
   const role = session?.role || "";
-  const myHospitalId = typeof session?.hospital === "string" ? session.hospital : (session?.hospital?._id || "");
-  const isPharmacist = role === "pharmacien";
-  const canManage = role === "admin" || role === "pharmacien";
+  const myHospitalId = sessionHospitalId(session);
+  const isScoped = isOwnStockRole(role);
+  const canManage = canManageStock(role);
+  const scopeLabel = ownStockLabel(session, myHospitalId);
 
   const [rows, setRows] = useState<StockRow[]>([]);
   const [drugs, setDrugs] = useState<DrugRow[]>([]);
@@ -1358,17 +1422,18 @@ function StocksPage() {
 
   async function loadRefs() {
     try {
-      const [dr, hr] = await Promise.all([authFetch("/api/drugs"), (!isPharmacist ? authFetch("/api/hospitals") : Promise.resolve(null))]);
+      const [dr, hr] = await Promise.all([authFetch("/api/drugs"), (!isScoped ? authFetch("/api/hospitals?includePchDepot=true") : Promise.resolve(null))]);
       if (dr) { const d = await dr.json(); if (dr.ok) setDrugs(Array.isArray(d.data) ? d.data : []); }
       if (hr) { const d = await hr.json(); if (hr.ok) setHospitals(Array.isArray(d.data) ? d.data : []); }
     } catch {}
   }
 
-  async function load() {
-    setLoading(true); setError("");
+  async function load(background = false) {
+    if (!background) setLoading(true);
+    setError("");
     try {
       const params = new URLSearchParams();
-      const h = isPharmacist ? myHospitalId : filterHospital;
+      const h = isScoped ? myHospitalId : filterHospital;
       if (h) params.set("hospital", h);
       if (filterDrug) params.set("drug", filterDrug);
       const qs = params.toString() ? `?${params.toString()}` : "";
@@ -1382,9 +1447,9 @@ function StocksPage() {
   }
 
   useEffect(() => { loadRefs(); }, []);
-  useEffect(() => { load(); }, [filterHospital, filterDrug]);
+  useAutoRefresh(load, [filterHospital, filterDrug]);
 
-  function resetForm() { setEditingId(null); setForm({ drug: "", hospital: isPharmacist ? myHospitalId : "", monthlyConsumption: "0" }); }
+  function resetForm() { setEditingId(null); setForm({ drug: "", hospital: isScoped ? myHospitalId : "", monthlyConsumption: "0" }); }
   function startEdit(r: StockRow) {
     setEditingId(r._id);
     setForm({ drug: hid(r.drug), hospital: hid(r.hospital), monthlyConsumption: String(r.monthlyConsumption ?? 0) });
@@ -1397,7 +1462,7 @@ function StocksPage() {
       const payload: any = { monthlyConsumption: Number(form.monthlyConsumption) };
       let url = "/api/stocks"; let method = "POST";
       if (editingId) { url = `/api/stocks/${editingId}`; method = "PATCH"; }
-      else { payload.drug = form.drug; payload.hospital = isPharmacist ? myHospitalId : form.hospital; }
+      else { payload.drug = form.drug; payload.hospital = isScoped ? myHospitalId : form.hospital; }
       const res = await authFetch(url, { method, body: JSON.stringify(payload) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || "Erreur lors de l'enregistrement.");
@@ -1429,13 +1494,13 @@ function StocksPage() {
           {drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci} ({d.dosage})</option>)}
         </select>
       </div>
-      {!isPharmacist && <div className="grid gap-1.5 text-sm font-semibold"><span>Filtrer par hôpital</span>
+      {!isScoped && <div className="grid gap-1.5 text-sm font-semibold"><span>Filtrer par hôpital</span>
         <select aria-label="Filtrer par hôpital" value={filterHospital} onChange={e => setFilterHospital(e.target.value)} className={`${field} min-w-[220px]`}>
           <option value="">Tous les hôpitaux</option>
           {hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}
         </select>
       </div>}
-      {isPharmacist && <div className="text-sm text-[#52657a]"><span className="font-semibold">Hôpital :</span> {session?.hospital?.name || myHospitalId || "Votre hôpital (scopé)"}</div>}
+      {isScoped && <div className="text-sm text-[#52657a]"><span className="font-semibold">{role === "pch" ? "Dépôt central :" : "Hôpital :"}</span> {scopeLabel}</div>}
       <button type="button" onClick={() => load()} className={secondary}><Icon name="search" size={16} /> Actualiser</button>
     </div>
 
@@ -1450,9 +1515,9 @@ function StocksPage() {
               {drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci} ({d.dosage})</option>)}
             </select>
           </label>
-          <label className="grid gap-1.5 text-sm font-semibold">Hôpital
-            {isPharmacist
-              ? <input value={session?.hospital?.name || myHospitalId || "Hôpital assigné"} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
+          <label className="grid gap-1.5 text-sm font-semibold">{role === "pch" ? "Dépôt central PCH" : "Hôpital"}
+            {isScoped
+              ? <input value={scopeLabel} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
               : <select required disabled={!!editingId} value={form.hospital} onChange={e => setForm({ ...form, hospital: e.target.value })} className={`${field} disabled:bg-[#f4f7fb]`}>
                   <option value="">Sélectionner un hôpital</option>
                   {hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}
@@ -1498,11 +1563,12 @@ function StocksPage() {
 }
 
 function MovementsPage() {
-  const session = (() => { try { return JSON.parse(localStorage.getItem("onco_user") || "null"); } catch { return null; } })() as { role?: string; hospital?: any } | null;
+  const session = getSessionUser();
   const role = session?.role || "";
-  const myHospitalId = typeof session?.hospital === "string" ? session.hospital : (session?.hospital?._id || "");
-  const isPharmacist = role === "pharmacien";
-  const canManage = role === "admin" || role === "pharmacien";
+  const myHospitalId = sessionHospitalId(session);
+  const isScoped = isOwnStockRole(role);
+  const canManage = canManageStock(role);
+  const scopeLabel = ownStockLabel(session, myHospitalId);
 
   const [rows, setRows] = useState<MovementRow[]>([]);
   const [drugs, setDrugs] = useState<DrugRow[]>([]);
@@ -1527,7 +1593,7 @@ function MovementsPage() {
     try {
       const [dr, hr, lr] = await Promise.all([
         authFetch("/api/drugs"),
-        (!isPharmacist ? authFetch("/api/hospitals") : Promise.resolve(null)),
+        (!isScoped ? authFetch("/api/hospitals?includePchDepot=true") : Promise.resolve(null)),
         authFetch("/api/lots"),
       ]);
       if (dr) { const d = await dr.json(); if (dr.ok) setDrugs(Array.isArray(d.data) ? d.data : []); }
@@ -1536,11 +1602,12 @@ function MovementsPage() {
     } catch {}
   }
 
-  async function load() {
-    setLoading(true); setError("");
+  async function load(background = false) {
+    if (!background) setLoading(true);
+    setError("");
     try {
       const params = new URLSearchParams();
-      const h = isPharmacist ? myHospitalId : filterHospital;
+      const h = isScoped ? myHospitalId : filterHospital;
       if (h) params.set("hospital", h);
       if (filterDrug) params.set("drug", filterDrug);
       if (filterType) params.set("type", filterType);
@@ -1555,9 +1622,9 @@ function MovementsPage() {
   }
 
   useEffect(() => { loadRefs(); }, []);
-  useEffect(() => { load(); }, [filterHospital, filterDrug, filterType]);
+  useAutoRefresh(load, [filterHospital, filterDrug, filterType]);
 
-  const formHospital = isPharmacist ? myHospitalId : form.hospital;
+  const formHospital = isScoped ? myHospitalId : form.hospital;
   const filteredLots = lots.filter(l => {
     if (form.drug && hid(l.drug) !== form.drug) return false;
     if (formHospital && hid(l.hospital) !== formHospital) return false;
@@ -1569,7 +1636,7 @@ function MovementsPage() {
     try {
       const payload: any = {
         drug: form.drug,
-        hospital: isPharmacist ? myHospitalId : form.hospital,
+        hospital: isScoped ? myHospitalId : form.hospital,
         lot: form.lot,
         type: form.type,
         reason: form.reason || undefined,
@@ -1582,7 +1649,7 @@ function MovementsPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || "Erreur lors de l'enregistrement.");
       setNotice("Mouvement enregistré.");
-      setForm({ drug: form.drug, hospital: isPharmacist ? myHospitalId : form.hospital, lot: "", type: "IN", quantity: "", actualQuantity: "", reason: "", movementDate: "" });
+      setForm({ drug: form.drug, hospital: isScoped ? myHospitalId : form.hospital, lot: "", type: "IN", quantity: "", actualQuantity: "", reason: "", movementDate: "" });
       await loadRefs(); // refresh lot quantities
       await load();
     } catch (e: any) {
@@ -1595,13 +1662,13 @@ function MovementsPage() {
       <div className="grid gap-1.5 text-sm font-semibold"><span>Médicament</span>
         <select aria-label="Filtrer médicament" value={filterDrug} onChange={e => setFilterDrug(e.target.value)} className={`${field} min-w-[200px]`}><option value="">Tous</option>{drugs.map(d => <option key={d._id} value={d._id}>{d.name}</option>)}</select>
       </div>
-      {!isPharmacist && <div className="grid gap-1.5 text-sm font-semibold"><span>Hôpital</span>
+      {!isScoped && <div className="grid gap-1.5 text-sm font-semibold"><span>Hôpital</span>
         <select aria-label="Filtrer hôpital" value={filterHospital} onChange={e => setFilterHospital(e.target.value)} className={`${field} min-w-[200px]`}><option value="">Tous</option>{hospitals.map(h => <option key={h._id} value={h._id}>{h.name}</option>)}</select>
       </div>}
       <div className="grid gap-1.5 text-sm font-semibold"><span>Type</span>
         <select aria-label="Filtrer type" value={filterType} onChange={e => setFilterType(e.target.value)} className={`${field} min-w-[160px]`}><option value="">Tous</option><option value="IN">IN (entrée)</option><option value="OUT">OUT (sortie)</option><option value="ADJUSTMENT">ADJUSTMENT</option></select>
       </div>
-      {isPharmacist && <div className="text-sm text-[#52657a]"><span className="font-semibold">Hôpital :</span> {session?.hospital?.name || myHospitalId || "Votre hôpital"}</div>}
+      {isScoped && <div className="text-sm text-[#52657a]"><span className="font-semibold">{role === "pch" ? "Dépôt central :" : "Hôpital :"}</span> {scopeLabel}</div>}
       <button type="button" onClick={() => { load(); loadRefs(); }} className={secondary}><Icon name="search" size={16} /> Actualiser</button>
     </div>
 
@@ -1620,8 +1687,8 @@ function MovementsPage() {
               <option value="">Sélectionner</option>{drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci}</option>)}
             </select>
           </label>
-          <label className="grid gap-1.5 text-sm font-semibold">Hôpital
-            {isPharmacist ? <input value={session?.hospital?.name || myHospitalId || "Hôpital assigné"} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
+          <label className="grid gap-1.5 text-sm font-semibold">{role === "pch" ? "Dépôt central PCH" : "Hôpital"}
+            {isScoped ? <input value={scopeLabel} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
               : <select required value={form.hospital} onChange={e => setForm({ ...form, hospital: e.target.value, lot: "" })} className={field}>
                   <option value="">Sélectionner</option>{hospitals.map(h => <option key={h._id} value={h._id}>{h.name}</option>)}
                 </select>}
@@ -1673,11 +1740,12 @@ function MovementsPage() {
 }
 
 function TransfersPage() {
-  const session = (() => { try { return JSON.parse(localStorage.getItem("onco_user") || "null"); } catch { return null; } })() as { role?: string; hospital?: any } | null;
+  const session = getSessionUser();
   const role = session?.role || "";
-  const myHospitalId = typeof session?.hospital === "string" ? session.hospital : (session?.hospital?._id || "");
-  const isPharmacist = role === "pharmacien";
-  const canManage = role === "admin" || role === "pharmacien";
+  const myHospitalId = sessionHospitalId(session);
+  const isScoped = isOwnStockRole(role);
+  const canManage = canManageStock(role);
+  const scopeLabel = ownStockLabel(session, myHospitalId);
 
   const [rows, setRows] = useState<TransferRow[]>([]);
   const [drugs, setDrugs] = useState<DrugRow[]>([]);
@@ -1698,14 +1766,15 @@ function TransfersPage() {
 
   async function loadRefs() {
     try {
-      const [dr, hr, lr] = await Promise.all([authFetch("/api/drugs"), authFetch("/api/hospitals"), authFetch("/api/lots")]);
+      const [dr, hr, lr] = await Promise.all([authFetch("/api/drugs"), authFetch("/api/hospitals?includePchDepot=true"), authFetch("/api/lots")]);
       if (dr) { const d = await dr.json(); if (dr.ok) setDrugs(Array.isArray(d.data) ? d.data : []); }
       if (hr) { const d = await hr.json(); if (hr.ok) setHospitals(Array.isArray(d.data) ? d.data : []); }
       if (lr) { const d = await lr.json(); if (lr.ok) setLots(Array.isArray(d.data) ? d.data : []); }
     } catch {}
   }
-  async function load() {
-    setLoading(true); setError("");
+  async function load(background = false) {
+    if (!background) setLoading(true);
+    setError("");
     try {
       const res = await authFetch("/api/transfers");
       const data = await res.json();
@@ -1715,9 +1784,10 @@ function TransfersPage() {
       if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur de chargement.");
     } finally { setLoading(false); }
   }
-  useEffect(() => { loadRefs(); load(); }, []);
+  useEffect(() => { loadRefs(); }, []);
+  useAutoRefresh(load, []);
 
-  const fromHospital = isPharmacist ? myHospitalId : form.fromHospital;
+  const fromHospital = isScoped ? myHospitalId : form.fromHospital;
   const filteredLots = lots.filter(l => {
     if (form.drug && hid(l.drug) !== form.drug) return false;
     if (fromHospital && hid(l.hospital) !== fromHospital) return false;
@@ -1727,12 +1797,12 @@ function TransfersPage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setSaving(true); setError(""); setNotice("");
     try {
-      const payload: any = { drug: form.drug, fromHospital: isPharmacist ? myHospitalId : form.fromHospital, toHospital: form.toHospital, lot: form.lot, quantity: Number(form.quantity), note: form.note || undefined };
+      const payload: any = { drug: form.drug, fromHospital: isScoped ? myHospitalId : form.fromHospital, toHospital: form.toHospital, lot: form.lot, quantity: Number(form.quantity), note: form.note || undefined };
       const res = await authFetch("/api/transfers", { method: "POST", body: JSON.stringify(payload) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || "Erreur lors de la création.");
       setNotice("Transfert créé.");
-      setForm({ drug: "", fromHospital: isPharmacist ? myHospitalId : "", toHospital: "", lot: "", quantity: "", note: "" });
+      setForm({ drug: "", fromHospital: isScoped ? myHospitalId : "", toHospital: "", lot: "", quantity: "", note: "" });
       await load();
     } catch (e: any) {
       if (e?.message !== "Session expirée. Veuillez vous reconnecter.") setError(e.message || "Erreur lors de la création.");
@@ -1757,25 +1827,25 @@ function TransfersPage() {
   function canDispatch(t: TransferRow) {
     if (t.status !== "VALIDATED") return false;
     if (role === "admin") return true;
-    if (isPharmacist) return hid(t.fromHospital) === myHospitalId;
+    if (isScoped) return hid(t.fromHospital) === myHospitalId;
     return false;
   }
   function canReceive(t: TransferRow) {
     if (t.status !== "IN_TRANSIT") return false;
     if (role === "admin") return true;
-    if (isPharmacist) return hid(t.toHospital) === myHospitalId;
+    if (isScoped) return hid(t.toHospital) === myHospitalId;
     return false;
   }
   function canCancel(t: TransferRow) {
     if (!["PENDING", "PROPOSED", "VALIDATED"].includes(t.status)) return false;
     if (role === "admin") return true;
-    if (isPharmacist) return hid(t.fromHospital) === myHospitalId || hid(t.toHospital) === myHospitalId;
+    if (isScoped) return hid(t.fromHospital) === myHospitalId || hid(t.toHospital) === myHospitalId;
     return false;
   }
   function canValidate(t: TransferRow) {
     if (!["PENDING", "PROPOSED"].includes(t.status)) return false;
     if (role === "admin") return true;
-    if (isPharmacist) return hid(t.fromHospital) === myHospitalId || hid(t.toHospital) === myHospitalId;
+    if (isScoped) return hid(t.fromHospital) === myHospitalId || hid(t.toHospital) === myHospitalId;
     return false;
   }
 
@@ -1790,8 +1860,8 @@ function TransfersPage() {
           <label className="grid gap-1.5 text-sm font-semibold">Médicament
             <select required value={form.drug} onChange={e => setForm({ ...form, drug: e.target.value, lot: "" })} className={field}><option value="">Sélectionner</option>{drugs.map(d => <option key={d._id} value={d._id}>{d.name} — {d.dci}</option>)}</select>
           </label>
-          <label className="grid gap-1.5 text-sm font-semibold">Hôpital source
-            {isPharmacist ? <input value={session?.hospital?.name || myHospitalId || "Hôpital assigné"} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
+          <label className="grid gap-1.5 text-sm font-semibold">{role === "pch" ? "Dépôt central PCH (source)" : "Hôpital source"}
+            {isScoped ? <input value={scopeLabel} disabled className={`${field} disabled:bg-[#f4f7fb]`} />
               : <select required value={form.fromHospital} onChange={e => setForm({ ...form, fromHospital: e.target.value, lot: "" })} className={field}><option value="">Sélectionner</option>{hospitals.map(h => <option key={h._id} value={h._id}>{h.name}</option>)}</select>}
           </label>
           <label className="grid gap-1.5 text-sm font-semibold">Hôpital destination
@@ -1997,6 +2067,7 @@ function DrugsAdmin() {
 function UsersAdmin() {
   const [users, setUsers] = useState<UserRow[]>([]);
   const [hospitals, setHospitals] = useState<HospitalRow[]>([]);
+  const [depotName, setDepotName] = useState("Dépôt central PCH");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -2010,13 +2081,17 @@ function UsersAdmin() {
     try {
       const [usersRes, hospitalsRes] = await Promise.all([
         authFetch("/api/users"),
-        authFetch("/api/hospitals"),
+        authFetch("/api/hospitals?includePchDepot=true"),
       ]);
       const usersData = await usersRes.json();
       const hospitalsData = await hospitalsRes.json();
       if (!usersRes.ok) throw new Error(usersData.message || "Impossible de charger les utilisateurs.");
       setUsers(usersData.data || []);
-      if (hospitalsRes.ok) setHospitals(hospitalsData.data || []);
+      if (hospitalsRes.ok) {
+        const all: HospitalRow[] = hospitalsData.data || [];
+        setHospitals(all.filter(h => !h.isPchDepot));
+        setDepotName(all.find(h => h.isPchDepot)?.name || "Dépôt central PCH");
+      }
     } catch (e: any) {
       setError(e.message || "Erreur de chargement.");
     } finally {
@@ -2051,7 +2126,7 @@ function UsersAdmin() {
     setError("");
     setNotice("");
     try {
-      const payload: any = { name: form.name, email: form.email, role: form.role, hospital: form.hospital || null };
+      const payload: any = { name: form.name, email: form.email, role: form.role, hospital: form.role === "pch" ? undefined : (form.hospital || null) };
       if (form.password) payload.password = form.password;
       if (!editingId && !form.password) {
         setError("Le mot de passe est obligatoire pour un nouvel utilisateur.");
@@ -2106,8 +2181,10 @@ function UsersAdmin() {
           <div><label className="mb-1.5 block text-sm font-medium text-[#34455b]">Rôle</label>
             <div className="relative"><select className={`${field} appearance-none pr-8`} value={form.role} onChange={e => setForm({ ...form, role: e.target.value as Role })}>{roles.map(r => <option key={r} value={r}>{r}</option>)}</select><Icon name="down" size={15} className="pointer-events-none absolute right-3 top-3.5 text-[#52657a]" /></div>
           </div>
-          <div><label className="mb-1.5 block text-sm font-medium text-[#34455b]">Hôpital</label>
-            <div className="relative"><select className={`${field} appearance-none pr-8`} value={form.hospital} onChange={e => setForm({ ...form, hospital: e.target.value })}><option value="">Aucun</option>{hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}</select><Icon name="down" size={15} className="pointer-events-none absolute right-3 top-3.5 text-[#52657a]" /></div>
+          <div><label className="mb-1.5 block text-sm font-medium text-[#34455b]">{form.role === "pch" ? "Dépôt central PCH" : "Hôpital"}</label>
+            {form.role === "pch"
+              ? <input className={`${field} bg-[#f4f7fb]`} value={depotName} disabled />
+              : <div className="relative"><select className={`${field} appearance-none pr-8`} value={form.hospital} onChange={e => setForm({ ...form, hospital: e.target.value })}><option value="">Aucun</option>{hospitals.map(h => <option key={h._id} value={h._id}>{h.name}{h.city ? ` (${h.city})` : ""}</option>)}</select><Icon name="down" size={15} className="pointer-events-none absolute right-3 top-3.5 text-[#52657a]" /></div>}
           </div>
           {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
           {notice && <p role="status" className="rounded-lg bg-[#eaf7f1] px-3 py-2 text-sm text-[#125c48]">{notice}</p>}
@@ -2121,7 +2198,7 @@ function UsersAdmin() {
       <section className={`${panel} p-5`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div><h2 className="text-lg font-extrabold">Liste des utilisateurs</h2><p className={`mt-1 ${muted}`}>{users.length} utilisateur{users.length > 1 ? "s" : ""}</p></div>
-          <button onClick={load} className={secondary}>Actualiser</button>
+          <button onClick={() => void load()} className={secondary}>Actualiser</button>
         </div>
         {loading ? <p className={`mt-4 ${muted}`}>Chargement...</p> : users.length === 0 ? <p className={`mt-4 ${muted}`}>Aucun utilisateur.</p> : (
           <div className="mt-4 overflow-x-auto">
@@ -2161,8 +2238,11 @@ function NeedsPage() {
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState({ hospital: "", dci: "", dosage: "", quantity: "", dueDate: "", localization: "", protocol: "", cycles: "" });
   const { protocols, addProtocol } = useProtocolCatalog();
-  async function load() {
-    try { setLoading(true); setError(""); const [nR, hR] = await Promise.all([authFetch('/api/needs'), authFetch('/api/hospitals')]);
+  async function load(background = false) {
+    try {
+      if (!background) setLoading(true);
+      setError("");
+      const [nR, hR] = await Promise.all([authFetch('/api/needs'), authFetch('/api/hospitals')]);
       const nJ = await nR.json(); const hJ = await hR.json();
       if (!nR.ok) throw new Error(nJ.message || 'Impossible de charger les besoins.');
       setRows(Array.isArray(nJ.data) ? nJ.data : []);
@@ -2170,7 +2250,7 @@ function NeedsPage() {
     } catch(e:any){ if(e?.message!=='Session expirée. Veuillez vous reconnecter.') setError(e.message||'Erreur.'); }
     finally { setLoading(false); }
   }
-  useEffect(()=>{ load(); }, []);
+  useAutoRefresh(load, []);
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); setError(""); setNotice("");
     if (form.protocol.trim().toLowerCase() === AUTRE_PROTOCOL.toLowerCase()) {
