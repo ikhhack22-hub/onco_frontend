@@ -921,15 +921,24 @@ async function authFetch(path: string, init: RequestInit = {}) {
   return res;
 }
 
-type SessionUser = { role?: string; hospital?: any } | null;
+type SessionUser = { role?: string; hospital?: any; pchDepot?: any } | null;
 function getSessionUser(): SessionUser {
   try { return JSON.parse(localStorage.getItem(USER_KEY) || "null"); } catch { return null; }
 }
 function sessionHospitalId(session: SessionUser): string {
+  // PCH owns the central depot but does not belong to a care hospital.
+  if (session?.role === "pch") {
+    const d = session?.pchDepot;
+    if (d) return typeof d === "string" ? d : (d._id || "");
+    // legacy fallback (older sessions stored depot as hospital)
+    if (session?.hospital) return typeof session.hospital === "string" ? session.hospital : (session.hospital._id || "");
+    return "";
+  }
   if (!session?.hospital) return "";
   return typeof session.hospital === "string" ? session.hospital : (session.hospital._id || "");
 }
 function ownStockLabel(session: SessionUser, myHospitalId: string): string {
+  if (session?.role === "pch") return session?.pchDepot?.name || session?.hospital?.name || "Dépôt central PCH";
   return session?.hospital?.name || myHospitalId || "Votre stock";
 }
 // Pharmacien (assigned hospital) and PCH (central depot) each own a scoped stock.
@@ -938,7 +947,7 @@ const canManageStock = (role?: string) => role === "admin" || isOwnStockRole(rol
 
 const roles = ["admin", "pharmacien", "oncologue", "pch", "administration"] as const;
 type Role = typeof roles[number];
-type UserRow = { _id?: string; id?: string; name: string; email: string; role: Role; hospital?: { _id: string; name: string; city?: string; kind?: string } | string | null };
+type UserRow = { _id?: string; id?: string; name: string; email: string; role: Role; hospital?: { _id: string; name: string; city?: string; kind?: string } | string | null; pchDepot?: { _id: string; name: string; isPchDepot?: boolean } | null };
 type HospitalRow = { _id: string; name: string; city?: string; kind?: string; isPchDepot?: boolean };
 type DrugRow = { _id: string; name: string; dci: string; dosage: string };
 type LotRow = {
@@ -2207,7 +2216,9 @@ function UsersAdmin() {
               <tbody className="divide-y divide-[#e9eef3]">
                 {users.map(u => {
                   const id = (u._id || u.id || "") as string;
-                  const hospitalName = typeof u.hospital === "object" && u.hospital ? u.hospital.name : "—";
+                  const hospitalName = u.role === "pch"
+                    ? (u.pchDepot?.name || "Dépôt central PCH")
+                    : (typeof u.hospital === "object" && u.hospital ? u.hospital.name : "—");
                   return <tr key={id}>
                     <td className="py-3 pr-3 font-semibold text-[#263a52]">{u.name}</td>
                     <td className="py-3 pr-3 text-[#52657a]">{u.email}</td>
